@@ -1,0 +1,12 @@
+# Ignore everything by default
+*
+
+# Allow directories so git can look inside them
+!*/
+
+# Allow .gitignore itself
+!.gitignore
+
+# Allow all python and markdown files
+!*.py
+!*.md
