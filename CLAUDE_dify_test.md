@@ -3,8 +3,9 @@
 對「**同一個模型、同一批 16 題**」分別跑兩條路徑並整合比較：**Ollama 直連**（PC→SSH→Mac Ollama）與 **Dify 工作流**（PC→HTTP streaming→Mac Dify，Dify 內部再呼叫 Ollama）。目的：量化「加上 Dify 編排層」對準確率與延遲的影響，並完整擷取 Dify 的 Log / raw data / 提示詞。
 
 ## 檔案
-- **`dify_test.py`** — 主腳本（重用 `ollama_ssh_test.py` 的測試案例/計分/Ollama 半段，新增 Dify streaming 半段與整合圖）
-- **`ollama_ssh_test.py`** — 被 import 重用（`TEST_CASES`/`SYSTEM_PROMPT`/`score_response`/`run_remote_ollama_test`/`build_options`/SSH 設定/圖表字型）
+- **`dify_test.py`** — 主腳本（重用 `ollama_ssh_test.py` 的 Ollama 半段/圖表；grounding+案例+計分改用 `ha_grounding.py`，新增 Dify streaming 半段與整合圖）
+- **`ha_grounding.py`** — ⭐ 真實 HA 領域邏輯（`load_catalog`/`build_system_prompt`/`REAL_TEST_CASES`/`score_service_call`/`to_ha_payload`）。詳見下方「真實 HA grounding」節
+- **`ollama_ssh_test.py`** — 被 import 重用（`run_remote_ollama_test`/`build_options`/`BASE_PAYLOAD`/SSH 設定/圖表字型/`MODEL_TO_GROUP`）。其 `SYSTEM_PROMPT`/`TEST_CASES`/`score_response`（虛構設備、舊 schema）**已不再被 dify_test.py 使用**
 - **`analyze_logs.py`** — 被 import 重用（產 `model_fail_cases_details.md`，把 backend 當「設定檔」維度）
 - **`{時間}_dify_test/`** — 每次執行的產出資料夾（log/csv/png/jsonl 全在裡面）
 
@@ -14,6 +15,19 @@ python3 dify_test.py              # 正式跑（依 MODELS 清單）
 python3 dify_test.py --selftest   # 純 assert 自我檢查（計分契約 + SSE 解析），不連線
 ```
 不需參數。設定都在頂部「使用者設定區」。
+
+## ⭐ 真實 HA grounding + 結構化 service call 輸出（`ha_grounding.py`）
+
+原本 grounding 是**虛構設備**（`light.living_room`、`climate.main`…，真實 HA 根本沒有），輸出 `{intent,entity_id,value}` 也**不能直接被 HA 執行**。現改為：
+
+- **真實 catalog（python 端）**：`load_catalog()` 從 `ha_data/ha_real_data/home_assistant_state_by_template_v2.json` 動態解析出**可控 entity**（`light`/`media_player`/`climate`/`cover`/`lock`/`switch`/`fan`）。此 HA dump **只是參考**——換一份 dump 或 HA 改設備，grounding 與可執行判定就跟著變。本機實測只有 1 盞燈（`light.led_bulb_t2_e27_cct`，客廳，只 color_temp 無 RGB）＋ 樹莓派 media_player 可控。
+- **新輸出 schema（LLM 端）**：`{domain, service, entity_id, data}`。`build_system_prompt(catalog)` 把精簡設備清單＋能力（可用 service、可否調亮度/顏色）注入提示詞，縮小小模型選擇空間、降幻覺。對應不到 → `{"domain":"unknown",...}` 優雅拒絕。
+- **驗證＋可執行 payload（python 端）**：`score_service_call()` 三態指標 `valid_json / executable / correct`；`executable` = entity 真存在且 service 被該 entity 支援且 data 能力對得上。`to_ha_payload()` 把合法結果組成 **dry-run** 可執行描述 `POST /api/services/<domain>/<service>`（body 帶 `entity_id`+data），**只產出、不發送**。
+- **低參數量模型分工**：LLM 只做 NL→service-call 的語意對應；「事實正確性」（entity 是否存在、能不能跑）由 python 用真實 catalog 把關。
+- **計分完全換新**：`correct` 以「是否等於**真實 HA 可執行的正解 command**」為準（`gold=None` 的案例須模型拒絕才算對），舊的 intent/value 比對不再使用。新增 **可執行率** 指標（見 `_test.log`／`_summary.csv` 的 `executable` 欄）。
+- **測試案例擴充**：`REAL_TEST_CASES` = 14 情境 × **ZH / EN / 中英混合(code-switched)** = 42 題（原本 16），含開關/切換/亮度(30%/最亮/最暗)/媒體player，及應拒絕例（設藍色、鎖前門、開車庫、設溫度、模糊指令）。
+
+> ⚠️ **Dify 半段對等性**：Dify workflow 的 LLM 節點提示詞在 **Dify UI** 內定義，非本腳本。要讓 Dify 半段公平對比新 schema，須到 Dify 編輯器把該節點提示詞換成同一份 grounded prompt（或改 workflow 讓 `inputs` 吃 `catalog`）。UI 未更新前，Dify 半段的準確率/可執行率會偏低。本輪已確保 **Ollama 直連半段**完整走真實 grounding。
 
 ## 架構與拓樸
 兩條路徑、同一批題、逐模型交錯跑：每個 model 先跑完 Ollama 16 題，再跑完 Dify 16 題，換下一個 model。

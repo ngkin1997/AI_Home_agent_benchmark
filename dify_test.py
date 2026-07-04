@@ -55,6 +55,17 @@ except ImportError:
     pass
 
 import analyze_logs
+import ha_grounding
+
+# 真實 HA 設備 grounding：從 dump 動態載入可控 entity catalog（HA dump 只是參考）。
+CATALOG = ha_grounding.load_catalog()
+# 同一份 grounded 提示詞，兩條路徑共用，確保 apples-to-apples。
+GROUNDED_SYSTEM_PROMPT = ha_grounding.build_system_prompt(CATALOG)
+# ponytail: runtime 覆寫共用模組的 system prompt，而非改 ollama_ssh_test.py —— 保住它獨立 benchmark
+# 的舊 schema 不受影響；Ollama 直連半段的 payload 會吃這份真實 grounding 提示詞。
+oll.BASE_PAYLOAD["system"] = GROUNDED_SYSTEM_PROMPT
+# 用真實 entity 為 gold 的擴充案例（ZH/EN/中英混合）取代虛構的 oll.TEST_CASES。
+TEST_CASES = ha_grounding.REAL_TEST_CASES
 
 # ==================== 使用者設定區 ====================
 # Dify Workflow API（Mac 上已部署）。API key 為「該 app」專屬。
@@ -74,7 +85,6 @@ MODELS = [
         "qwen3:8b-64k",
         "qwen3:14b-64k"
     ]
-
 # Ollama 直連用哪個速度設定檔（與 Dify 同題對比，固定一個即可）
 OLLAMA_PROFILE = "Optimized"
 
@@ -105,6 +115,22 @@ def _acc_color(acc_pct):
 # ====================================================
 
 
+def _extract_system_prompt(dify_prompt_json):
+    """從 Dify 實際提示詞（process_data.prompts 的 JSON 字串）抽出 system role 的文字，
+    讓 raw.log 一眼看出 Dify 這次到底用了哪一份 system prompt。"""
+    if not dify_prompt_json:
+        return "(無)"
+    try:
+        prompts = json.loads(dify_prompt_json)
+    except (json.JSONDecodeError, TypeError):
+        return dify_prompt_json
+    if isinstance(prompts, list):
+        for p in prompts:
+            if isinstance(p, dict) and str(p.get("role", "")).lower() == "system":
+                return p.get("text") or p.get("content") or "(system 無文字)"
+    return dify_prompt_json
+
+
 def _to_response_str(response_obj):
     """Dify outputs.response 可能是 dict 或 JSON 字串 → 統一成可被 score_response 解析的字串。"""
     if isinstance(response_obj, dict):
@@ -114,14 +140,19 @@ def _to_response_str(response_obj):
     return ""
 
 
-def run_dify_test(model, prompt):
+def run_dify_test(model, prompt, system=None):
     """POST Dify workflow（streaming），解析 SSE 取齊提示詞/raw/tokens/結構化結果。
+    傳入 system 時，作為 Dify workflow 的 `system` 入參覆寫掉工作流內建的預設系統提示詞
+    （已實測 Dify 的 LLM 節點會吃這個變數）→ 兩條路徑用同一份 grounded 提示詞比較才公平。
     永不丟例外，回傳 dict：
       {sent_payload, response_str, prompt_text, raw_text, total_tokens,
        elapsed_time, status, error, node_events}
     """
+    inputs = {"user": prompt, "model": model}
+    if system:
+        inputs["system"] = system
     body = {
-        "inputs": {"user": prompt, "model": model},
+        "inputs": inputs,
         "response_mode": "streaming",
         "user": DIFY_USER,
     }
@@ -186,7 +217,7 @@ def run_dify_test(model, prompt):
 
 
 def _invoke_ollama(ssh, model, prompt, gold, options, run_i, is_cold):
-    """跑一次 Ollama 直連，重用 oll.run_remote_ollama_test + oll.score_response。"""
+    """跑一次 Ollama 直連，重用 oll.run_remote_ollama_test + ha_grounding.score_service_call。"""
     last_call, last_err = None, None
     for attempt in range(1, MAX_RETRIES + 1):
         t0 = time.time()
@@ -198,10 +229,12 @@ def _invoke_ollama(ssh, model, prompt, gold, options, run_i, is_cold):
             total = resp.get("total_duration", 0) / 1e9 or (t1 - t0)
             tokens = (resp.get("eval_count", 0) or 0) + (resp.get("prompt_eval_count", 0) or 0)
             llm_response = resp.get("response", "")
-            score = oll.score_response(llm_response, gold)
+            score = ha_grounding.score_service_call(llm_response, gold, CATALOG)
             return {
                 "run_number": run_i, "response": llm_response, "total_duration": total,
                 "total_tokens": tokens, "valid_json": score["valid_json"], "correct": score["correct"],
+                "executable": score["executable"],
+                "ha_payload": ha_grounding.to_ha_payload(score["parsed"] or {}, CATALOG),
                 "cold_start": is_cold, "attempts": attempt, "error": None,
                 "sent_payload": call["sent_payload"], "raw": call["raw_stdout"],
             }
@@ -218,19 +251,21 @@ def _invoke_ollama(ssh, model, prompt, gold, options, run_i, is_cold):
 
 
 def _invoke_dify(model, prompt, gold, run_i, is_cold):
-    """跑一次 Dify，重用 oll.score_response 對結構化結果計分。"""
+    """跑一次 Dify，用 ha_grounding.score_service_call 對結構化結果計分。"""
     last_call, last_err = None, None
     for attempt in range(1, MAX_RETRIES + 1):
         t0 = time.time()
-        call = run_dify_test(model, prompt)
+        call = run_dify_test(model, prompt, system=GROUNDED_SYSTEM_PROMPT)
         wall = time.time() - t0
         last_call = call
         if call["error"] is None and call["response_str"]:
-            score = oll.score_response(call["response_str"], gold)
+            score = ha_grounding.score_service_call(call["response_str"], gold, CATALOG)
             return {
                 "run_number": run_i, "response": call["response_str"],
                 "total_duration": call["elapsed_time"] or wall, "total_tokens": call["total_tokens"],
                 "valid_json": score["valid_json"], "correct": score["correct"], "cold_start": is_cold,
+                "executable": score["executable"],
+                "ha_payload": ha_grounding.to_ha_payload(score["parsed"] or {}, CATALOG),
                 "attempts": attempt, "error": None, "sent_payload": call["sent_payload"],
                 "raw": call["raw_text"], "dify_prompt": call["prompt_text"],
                 "node_events": call["node_events"], "workflow": call["workflow"],
@@ -252,7 +287,7 @@ def _invoke_dify(model, prompt, gold, run_i, is_cold):
 def run_backend(backend, model, ssh, options):
     """對全 16 題跑某 backend，回傳 {case_name: {prompt, gold, runs:[...]}}。"""
     cases = {}
-    for idx, (case_name, prompt, gold) in enumerate(oll.TEST_CASES):
+    for idx, (case_name, prompt, gold) in enumerate(TEST_CASES):
         cases[case_name] = {"prompt": prompt, "gold": gold, "runs": []}
         runs_to_do = 4 if idx == 0 else RUN_COUNT_PER_CASE
         print(f"  [{backend}][{case_name}] 「{prompt}」")
@@ -273,7 +308,7 @@ def run_backend(backend, model, ssh, options):
 def summarize(cases):
     """單一 (model, backend) 的摘要：accuracy / consistency / valid_json / avg_total / avg_tokens。
     排除「第一案例第 1 次」冷啟動。"""
-    first = oll.TEST_CASES[0][0]
+    first = TEST_CASES[0][0]
     calc, valid, consistencies = [], [], []
     for name, c in cases.items():
         outs = []
@@ -290,6 +325,7 @@ def summarize(cases):
     n = len(calc) or 1
     return {
         "accuracy": sum(1 for r in calc if r.get("correct")) / n,
+        "executable_rate": sum(1 for r in calc if r.get("executable")) / n,
         "valid_json_rate": sum(1 for r in calc if r.get("valid_json")) / n,
         "consistency": (sum(consistencies) / len(consistencies)) if consistencies else 0.0,
         "avg_total": (sum(r["total_duration"] for r in valid) / len(valid)) if valid else 0.0,
@@ -559,8 +595,8 @@ def write_reports(results, summary, present_models, out_dir, timestamp):
         f.write(f"Ollama   : SSH {oll.SSH_HOST} | 設定檔 {OLLAMA_PROFILE}\n")
         f.write(f"Dify     : {DIFY_URL}\n")
         f.write(f"模型     : {', '.join(present_models)}\n")
-        f.write(f"案例數   : {len(oll.TEST_CASES)} 條；第一案例測 4 次並排除冷啟動，其餘 {RUN_COUNT_PER_CASE} 次\n")
-        f.write("-" * 80 + "\n【Ollama 系統提示詞 SYSTEM_PROMPT】\n" + oll.SYSTEM_PROMPT + "\n")
+        f.write(f"案例數   : {len(TEST_CASES)} 條（真實 HA grounding，ZH/EN/中英混合）；第一案例測 4 次並排除冷啟動，其餘 {RUN_COUNT_PER_CASE} 次\n")
+        f.write("-" * 80 + "\n【Ollama 系統提示詞（真實 HA grounding）】\n" + oll.BASE_PAYLOAD["system"] + "\n")
         f.write("【Dify 提示詞】由 Dify 工作流內部定義，實際送進 LLM 的提示詞見 dify_nodes.jsonl\n")
         f.write("=" * 80 + "\n\n")
         for model in present_models:
@@ -569,7 +605,8 @@ def write_reports(results, summary, present_models, out_dir, timestamp):
                 if not s:
                     continue
                 f.write("-" * 80 + f"\n模型: {model}  |  backend: {backend}\n" + "-" * 80 + "\n")
-                f.write(f"  📊 準確率(完全匹配): {s['accuracy']*100:5.1f}%  (目標 ≥90%)\n")
+                f.write(f"  📊 準確率(=真實可執行正解): {s['accuracy']*100:5.1f}%  (目標 ≥90%)\n")
+                f.write(f"  📊 可執行率(HA 真能跑)    : {s['executable_rate']*100:5.1f}%\n")
                 f.write(f"  📊 一致性率        : {s['consistency']*100:5.1f}%  (目標 ≥95%)\n")
                 f.write(f"  📊 合法 JSON 率    : {s['valid_json_rate']*100:5.1f}%  (目標 ≥99%)\n")
                 f.write(f"  ⏱  平均延遲        : {s['avg_total']:.3f} 秒\n")
@@ -599,11 +636,19 @@ def write_reports(results, summary, present_models, out_dir, timestamp):
                     f.write(f"# 指令: {c['prompt']}\n" + "#" * 80 + "\n")
                     f.write("--- 送出請求 ---\n" + (r.get("sent_payload") or "(空)") + "\n")
                     if backend == "Dify" and r.get("dify_prompt"):
-                        f.write("--- Dify 實際提示詞 ---\n" + r["dify_prompt"] + "\n")
+                        f.write("--- Dify 實際使用的 system prompt ---\n"
+                                + _extract_system_prompt(r["dify_prompt"]) + "\n")
+                        f.write("--- Dify 實際提示詞（完整 prompts 陣列）---\n" + r["dify_prompt"] + "\n")
                     if backend == "Dify" and r.get("workflow"):
                         f.write("--- Dify 工作流完整結果 (task_id/workflow_run_id/data 全記錄) ---\n"
                                 + json.dumps(r["workflow"], ensure_ascii=False, indent=2) + "\n")
                     f.write("--- 原始回應 ---\n" + (r.get("raw") or "(空)") + "\n")
+                    payload = r.get("ha_payload")
+                    if payload:
+                        f.write("--- HA 可執行 payload（dry-run，未發送）---\n"
+                                + json.dumps(payload, ensure_ascii=False) + "\n")
+                    else:
+                        f.write("--- HA 可執行 payload（dry-run）---\n(不可執行 / 優雅拒絕)\n")
                     if r.get("error"):
                         f.write("--- 失敗原因 ---\n" + str(r["error"]) + "\n")
                     f.write("\n")
@@ -612,13 +657,17 @@ def write_reports(results, summary, present_models, out_dir, timestamp):
     with open(os.path.join(out_dir, f"{timestamp}_summary.csv"), "w", newline="", encoding="utf-8-sig") as fc:
         w = csv.writer(fc)
         w.writerow(["group", "model", "backend", "case", "run", "prompt", "total_duration_s",
-                    "total_tokens", "valid_json", "correct", "cold_start", "response"])
+                    "total_tokens", "valid_json", "executable", "correct", "cold_start",
+                    "ha_payload", "response"])
         for (model, backend), cases in results.items():
             for name, c in cases.items():
                 for r in c["runs"]:
+                    payload = r.get("ha_payload")
                     w.writerow([oll.MODEL_TO_GROUP.get(model, "?"), model, backend, name, r["run_number"],
                                 c["prompt"], f"{r['total_duration']:.4f}", r["total_tokens"],
-                                r["valid_json"], r["correct"], "TRUE" if r.get("cold_start") else "FALSE",
+                                r["valid_json"], r.get("executable", False), r["correct"],
+                                "TRUE" if r.get("cold_start") else "FALSE",
+                                json.dumps(payload, ensure_ascii=False) if payload else "",
                                 r["response"].replace("\n", "\\n")])
 
     # ---- dify_nodes.jsonl（逐節點：提示詞 / raw / tokens）----
@@ -700,26 +749,34 @@ def main():
 
 
 def selftest():
-    """無框架純 assert 自我檢查：計分契約 + Dify SSE 解析。"""
-    # 1) 計分：Dify 風格 response dict 與 gold 匹配
-    gold = {"intent": "turn_on", "entity_id": "light.living_room", "value": None}
-    s = oll.score_response(_to_response_str({"intent": "turn_on", "entity_id": "light.living_room", "value": ""}), gold)
-    assert s["valid_json"] and s["correct"], s
-    s2 = oll.score_response(_to_response_str({"intent": "turn_off", "entity_id": "light.living_room", "value": ""}), gold)
+    """無框架純 assert 自我檢查：真實 HA service-call 計分 + Dify SSE 解析。"""
+    light = ha_grounding._LIGHT
+    # 1) 計分：真實可執行的 service call 與 gold 匹配（且真的 executable）
+    gold = {"domain": "light", "service": "turn_on", "entity_id": light, "data": {}}
+    s = ha_grounding.score_service_call(_to_response_str(gold), gold, CATALOG)
+    assert s["valid_json"] and s["executable"] and s["correct"], s
+    s2 = ha_grounding.score_service_call(
+        _to_response_str({"domain": "light", "service": "turn_off", "entity_id": light, "data": {}}),
+        gold, CATALOG)
     assert not s2["correct"], s2
+    # 幻覺 entity → 不可執行
+    s3 = ha_grounding.score_service_call(
+        _to_response_str({"domain": "light", "service": "turn_on", "entity_id": "light.ghost", "data": {}}),
+        gold, CATALOG)
+    assert not s3["executable"], s3
 
     # 2) SSE 解析：node_finished(llm) 抽提示詞/raw，workflow_finished 抽 response/tokens
     sse = "\n".join([
         'data: {"event":"node_started","data":{"node_type":"llm"}}',
         'data: {"event":"node_finished","data":{"node_type":"llm","title":"LLM",'
         '"process_data":{"prompts":[{"role":"system","text":"你是解析器"}]},'
-        '"outputs":{"text":"{\\"intent\\":\\"turn_on\\"}"},'
+        '"outputs":{"text":"{\\"domain\\":\\"light\\"}"},'
         '"execution_metadata":{"total_tokens":42}}}',
         'data: {"event":"workflow_finished","task_id":"TASK-1","workflow_run_id":"RUN-1",'
         '"data":{"id":"RUN-1","workflow_id":"WF-1","status":"succeeded","total_tokens":217,'
         '"total_steps":5,"created_at":1782715602,"finished_at":1782715607,'
-        '"elapsed_time":6.18,"error":null,"outputs":{"response":{"intent":"turn_on",'
-        '"entity_id":"light.living_room","value":""}}}}',
+        '"elapsed_time":6.18,"error":null,"outputs":{"response":{"domain":"light",'
+        '"service":"turn_on","entity_id":"' + light + '","data":{}}}}}',
         "data: [DONE]",
     ])
     # 用假 urlopen 餵 SSE
@@ -736,9 +793,9 @@ def selftest():
         urllib.request.urlopen = orig
     assert r["error"] is None, r["error"]
     assert "你是解析器" in r["prompt_text"], r["prompt_text"]
-    assert r["raw_text"] == '{"intent":"turn_on"}', r["raw_text"]
+    assert r["raw_text"] == '{"domain":"light"}', r["raw_text"]
     assert r["total_tokens"] == 217 and abs(r["elapsed_time"] - 6.18) < 1e-6, r
-    assert oll.score_response(r["response_str"], gold)["correct"], r["response_str"]
+    assert ha_grounding.score_service_call(r["response_str"], gold, CATALOG)["correct"], r["response_str"]
     # 工作流層級 raw_data 全留存
     assert r["workflow"]["task_id"] == "TASK-1", r["workflow"]
     assert r["workflow"]["workflow_run_id"] == "RUN-1", r["workflow"]
