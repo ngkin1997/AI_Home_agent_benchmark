@@ -54,17 +54,18 @@ try:
 except ImportError:
     pass
 
-import analyze_logs
 import ha_grounding
 
-# 真實 HA 設備 grounding：從 dump 動態載入可控 entity catalog（HA dump 只是參考）。
+# 真實 2-device catalog（LED 燈 + Raspberry Pi 5）。
+# 要換成 20-device 合成 fixture：CATALOG = ha_grounding.load_catalog(ha_grounding.DEFAULT_SYNTHETIC_JSON,
+# domain_services=ha_grounding.SYNTHETIC_DOMAIN_SERVICES)、TEST_CASES = ha_grounding.SYNTHETIC_TEST_CASES
+# （兩處要一起換，SYNTHETIC_TEST_CASES 的 gold entity_id 只在合成 catalog 存在，混用會全部判不可執行）。
 CATALOG = ha_grounding.load_catalog()
 # 同一份 grounded 提示詞，兩條路徑共用，確保 apples-to-apples。
 GROUNDED_SYSTEM_PROMPT = ha_grounding.build_system_prompt(CATALOG)
 # ponytail: runtime 覆寫共用模組的 system prompt，而非改 ollama_ssh_test.py —— 保住它獨立 benchmark
 # 的舊 schema 不受影響；Ollama 直連半段的 payload 會吃這份真實 grounding 提示詞。
 oll.BASE_PAYLOAD["system"] = GROUNDED_SYSTEM_PROMPT
-# 用真實 entity 為 gold 的擴充案例（ZH/EN/中英混合）取代虛構的 oll.TEST_CASES。
 TEST_CASES = ha_grounding.REAL_TEST_CASES
 
 # ==================== 使用者設定區 ====================
@@ -262,7 +263,11 @@ def _invoke_dify(model, prompt, gold, run_i, is_cold):
             score = ha_grounding.score_service_call(call["response_str"], gold, CATALOG)
             return {
                 "run_number": run_i, "response": call["response_str"],
-                "total_duration": call["elapsed_time"] or wall, "total_tokens": call["total_tokens"],
+                # Dify 的 workflow_finished.elapsed_time 偶爾會是負數（其 created_at/finished_at 時間戳
+                # 本身不一致，非我方計算誤差；約 6.5% 呼叫會發生），`x or wall` 對負數視為真值不會 fallback，
+                # 故需明確檢查 >0 才採信，否則退回本地量到的 wall-clock 時間。
+                "total_duration": call["elapsed_time"] if call["elapsed_time"] and call["elapsed_time"] > 0 else wall,
+                "total_tokens": call["total_tokens"],
                 "valid_json": score["valid_json"], "correct": score["correct"], "cold_start": is_cold,
                 "executable": score["executable"],
                 "ha_payload": ha_grounding.to_ha_payload(score["parsed"] or {}, CATALOG),
@@ -335,33 +340,44 @@ def summarize(cases):
 
 
 def generate_compare_chart(summary, models, chart_filename):
-    """整合圖：左=準確率(%) 分組長條、右=平均延遲(s) 分組長條，x=模型，兩系列 Ollama/Dify。"""
+    """整合圖（單一圖表）：柱=平均延遲(秒，左軸，格線每 1 秒)、點=準確率(%，右軸)，x=模型，Ollama/Dify 並排。"""
     plt = oll._setup_matplotlib()
     if plt is None:
         return None
+    import matplotlib.ticker as mticker
+
     x = list(range(len(models)))
     w = 0.38
-    fig, (ax_acc, ax_lat) = plt.subplots(1, 2, figsize=(max(11, 1.6 * len(models)), 6))
-    fig.suptitle("AI Home — Ollama 直連 vs Dify 工作流（同題整合比較）", fontsize=15, fontweight="bold")
+    fig, ax_lat = plt.subplots(figsize=(max(11, 1.6 * len(models)), 6))
+    fig.suptitle("AI Home — Ollama 直連 vs Dify 工作流（同題整合比較，柱=延遲/點=準確率）", fontsize=15, fontweight="bold")
+    ax_acc = ax_lat.twinx()
 
+    handles, labels = [], []
     for i, backend in enumerate(BACKENDS):
         off = (i - 0.5) * w
         accs = [summary.get((m, backend), {}).get("accuracy", 0.0) * 100 for m in models]
         lats = [summary.get((m, backend), {}).get("avg_total", 0.0) for m in models]
         color = BACKEND_COLORS[backend]
-        b1 = ax_acc.bar([xx + off for xx in x], accs, w, label=backend, color=color)
-        b2 = ax_lat.bar([xx + off for xx in x], lats, w, label=backend, color=color)
-        ax_acc.bar_label(b1, fmt="%.0f%%", fontsize=8)
-        ax_lat.bar_label(b2, fmt="%.2f", fontsize=8)
+        xs = [xx + off for xx in x]
+        bars = ax_lat.bar(xs, lats, w, color=color, alpha=0.85)
+        ax_lat.bar_label(bars, fmt="%.2f", fontsize=8)
+        pts = ax_acc.scatter(xs, accs, color=color, edgecolor="black", linewidth=0.6, s=70, zorder=5, marker="D")
+        for xx, v in zip(xs, accs):
+            ax_acc.annotate(f"{v:.0f}%", (xx, v), fontsize=8, ha="center",
+                             va="bottom", xytext=(0, 6), textcoords="offset points", color=color)
+        handles += [bars, pts]
+        labels += [f"{backend}（延遲，柱）", f"{backend}（準確率，點）"]
 
-    for ax, title, ylab in ((ax_acc, "準確率 (%)", "準確率 (%)"), (ax_lat, "平均延遲 (秒)", "秒")):
-        ax.set_xticks(x)
-        ax.set_xticklabels(models, rotation=15, ha="right", fontsize=9)
-        ax.set_title(title, fontsize=12)
-        ax.set_ylabel(ylab)
-        ax.legend()
-        ax.grid(axis="y", linestyle="--", alpha=0.4)
+    ax_lat.set_xticks(x)
+    ax_lat.set_xticklabels(models, rotation=15, ha="right", fontsize=9)
+    ax_lat.set_ylabel("平均延遲 (秒)")
+    ax_lat.yaxis.set_major_locator(mticker.MultipleLocator(1))  # 格線每 1 秒一格，方便讀出延遲差異
+    ax_lat.grid(axis="y", linestyle="--", alpha=0.4)
+    ax_lat.set_ylim(bottom=0)
+
+    ax_acc.set_ylabel("準確率 (%)")
     ax_acc.set_ylim(0, 105)
+    ax_lat.legend(handles, labels, loc="upper left", fontsize=8, ncol=2)
 
     fig.tight_layout(rect=[0, 0, 1, 0.95])
     fig.savefig(chart_filename, dpi=120)
@@ -613,7 +629,7 @@ def write_reports(results, summary, present_models, out_dir, timestamp):
                 f.write(f"  #  平均 tokens     : {s['avg_tokens']:.1f}\n")
                 f.write(f"  (有效 {s['valid_runs']}/{s['total_runs']} 次)\n\n")
 
-    # ---- output.log（analyze_logs 相容：backend 當設定檔）----
+    # ---- output.log（人類可讀的完整回覆紀錄，backend 當設定檔）----
     with open(os.path.join(out_dir, f"{timestamp}_output.log"), "w", encoding="utf-8") as f:
         f.write("=" * 80 + "\n  完整回覆紀錄（✓/✗ 是否匹配 Gold）\n" + "=" * 80 + "\n\n")
         for (model, backend), cases in results.items():
@@ -702,6 +718,10 @@ def write_reports(results, summary, present_models, out_dir, timestamp):
 
 def main():
     print("=" * 60 + "\n   Dify vs Ollama 直連 — 同題整合測試\n" + "=" * 60)
+    print("=" * 60 + f"\n【System Prompt】（{len(CATALOG)} 個可控 entity，{len(GROUNDED_SYSTEM_PROMPT)} 字元，"
+          "兩條路徑共用同一份）\n" + "=" * 60)
+    print(GROUNDED_SYSTEM_PROMPT)
+    print("=" * 60)
     if sys.platform.startswith("win"):
         import io
         sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
@@ -738,10 +758,9 @@ def main():
     write_reports(results, summary, MODELS, out_dir, timestamp)
 
     saved, n_pm = generate_all_charts(summary, MODELS, out_dir, timestamp)
-    analyze_logs.process_folder(out_dir)
 
     print(f"\n✅ 全部產出歸檔到: {out_dir}/")
-    print("  - 摘要 / 回覆 / RAW / CSV / dify_nodes.jsonl / fail-cases md")
+    print("  - 摘要 / 回覆 / RAW / CSV / dify_nodes.jsonl")
     for sc in saved:
         print(f"  - 圖表: {os.path.basename(sc)}")
     print(f"  - 每模型 Ollama vs Dify 比較圖: per_model/ （{n_pm} 張）")
@@ -749,20 +768,22 @@ def main():
 
 
 def selftest():
-    """無框架純 assert 自我檢查：真實 HA service-call 計分 + Dify SSE 解析。"""
+    """無框架純 assert 自我檢查：真實 HA service-call 計分 + Dify SSE 解析 + 目前作用中的 catalog/test case 配對。"""
+    # 計分邏輯本身的驗證固定用真實 2-device catalog，不受本檔目前把 CATALOG 切到哪份影響。
+    real_cat = ha_grounding.load_catalog()
     light = ha_grounding._LIGHT
     # 1) 計分：真實可執行的 service call 與 gold 匹配（且真的 executable）
     gold = {"domain": "light", "service": "turn_on", "entity_id": light, "data": {}}
-    s = ha_grounding.score_service_call(_to_response_str(gold), gold, CATALOG)
+    s = ha_grounding.score_service_call(_to_response_str(gold), gold, real_cat)
     assert s["valid_json"] and s["executable"] and s["correct"], s
     s2 = ha_grounding.score_service_call(
         _to_response_str({"domain": "light", "service": "turn_off", "entity_id": light, "data": {}}),
-        gold, CATALOG)
+        gold, real_cat)
     assert not s2["correct"], s2
     # 幻覺 entity → 不可執行
     s3 = ha_grounding.score_service_call(
         _to_response_str({"domain": "light", "service": "turn_on", "entity_id": "light.ghost", "data": {}}),
-        gold, CATALOG)
+        gold, real_cat)
     assert not s3["executable"], s3
 
     # 2) SSE 解析：node_finished(llm) 抽提示詞/raw，workflow_finished 抽 response/tokens
@@ -795,12 +816,27 @@ def selftest():
     assert "你是解析器" in r["prompt_text"], r["prompt_text"]
     assert r["raw_text"] == '{"domain":"light"}', r["raw_text"]
     assert r["total_tokens"] == 217 and abs(r["elapsed_time"] - 6.18) < 1e-6, r
-    assert ha_grounding.score_service_call(r["response_str"], gold, CATALOG)["correct"], r["response_str"]
+    assert ha_grounding.score_service_call(r["response_str"], gold, real_cat)["correct"], r["response_str"]
     # 工作流層級 raw_data 全留存
     assert r["workflow"]["task_id"] == "TASK-1", r["workflow"]
     assert r["workflow"]["workflow_run_id"] == "RUN-1", r["workflow"]
     assert r["workflow"]["data"]["total_steps"] == 5, r["workflow"]
     assert r["workflow"]["data"]["finished_at"] == 1782715607, r["workflow"]
+
+    # 3) elapsed_time 為負數（Dify 自報 created_at/finished_at 不一致的已知現象，非我方誤差）時，
+    # _invoke_dify 要 fallback 回 wall-clock，不能把負數原樣當成耗時（過去 `x or wall` 對負數視為真值不會退回）
+    sse_neg = sse.replace('"elapsed_time":6.18', '"elapsed_time":-1.23').replace('"task_id":"TASK-1"', '"task_id":"TASK-2"')
+    urllib.request.urlopen = lambda *a, **k: _Fake(sse_neg)
+    try:
+        rd = _invoke_dify("gemma4:e4b", "打開客廳的燈", gold, 1, False)
+    finally:
+        urllib.request.urlopen = orig
+    assert rd["total_duration"] > 0, f"elapsed_time 為負時應 fallback 回 wall-clock，實際 {rd['total_duration']}"
+
+    # 4) 本檔目前設定區已切回真實 2-device catalog/test case，兩者要成對，不能只換一邊
+    assert len(CATALOG) == 2, f"CATALOG 應為真實 2-device catalog，實際 {len(CATALOG)} 個 entity"
+    assert TEST_CASES is ha_grounding.REAL_TEST_CASES, "TEST_CASES 應指向 REAL_TEST_CASES，與 CATALOG 配對"
+
     print("selftest OK ✅")
 
 

@@ -28,22 +28,113 @@ DEFAULT_STATE_JSON = os.path.join(
     "ha_data", "ha_real_data", "home_assistant_state_by_template_v2.json"
 )
 
+# 合成 20-device dump：真實 HA 目前只有 1 light + 1 media_player 可控，不夠測「多 domain 最差情況」，
+# 故另建一份假資料橫跨 ~15 個 domain（不改真實 dump）。用法：load_catalog(DEFAULT_SYNTHETIC_JSON)。
+DEFAULT_SYNTHETIC_JSON = os.path.join(
+    "ha_data", "ha_synthetic", "ha_synthetic_20devices.json"
+)
+
+# System prompt 模板 + user prompt 測試案例，外部化成 JSON，方便 User 自行編輯 wording / 加減案例。
+DEFAULT_PROMPTS_JSON = os.path.join(os.path.dirname(__file__), "ha_grounding_prompts.json")
+with open(DEFAULT_PROMPTS_JSON, encoding="utf-8") as _f:
+    _PROMPTS = json.load(_f)
+SYSTEM_PROMPT_TEMPLATE = _PROMPTS["system_prompt_template"]
+
 # 可控 domain → 該 domain 的核心 service 集合。
 # JSON dump 只帶 supported_features 位元遮罩（版本相關、易碎），故服務清單改用穩定的 domain 預設，
 # entity 清單仍動態取自 dump。這是刻意的簡化（ponytail: domain 預設服務表，需要更細再從 HA /api/services 拉）。
 DOMAIN_SERVICES = {
     "light": ["turn_on", "turn_off", "toggle"],
     "switch": ["turn_on", "turn_off", "toggle"],
-    "fan": ["turn_on", "turn_off", "toggle"],
-    "lock": ["lock", "unlock"],
-    "cover": ["open_cover", "close_cover", "stop_cover"],
-    "climate": ["set_temperature", "set_hvac_mode", "turn_on", "turn_off"],
+    "fan": ["turn_on", "turn_off", "toggle", "set_percentage", "set_preset_mode", "oscillate",
+            "set_direction", "increase_speed", "decrease_speed"],
+    "lock": ["lock", "unlock", "open"],
+    "cover": ["open_cover", "close_cover", "stop_cover", "toggle", "set_cover_position",
+              "open_cover_tilt", "close_cover_tilt", "stop_cover_tilt", "toggle_cover_tilt",
+              "set_cover_tilt_position"],
+    "climate": ["set_temperature", "set_hvac_mode", "set_fan_mode", "set_humidity",
+                "set_preset_mode", "set_swing_mode", "turn_on", "turn_off"],
     "media_player": [
         "turn_on", "turn_off", "toggle",
-        "media_play", "media_pause", "media_stop", "volume_set", "volume_mute",
+        "media_play", "media_pause", "media_stop", "volume_set", "volume_mute", "select_source",
     ],
 }
 CONTROLLABLE_DOMAINS = set(DOMAIN_SERVICES)
+
+# 20-device 合成 fixture 用的新增 domain。不併進 DOMAIN_SERVICES/CONTROLLABLE_DOMAINS 全域表——
+# 真實 dump 裡 number/select/button/update 這些 domain 本身就有一堆非指令用的雜項 entity（開機級別、
+# 感應器保持時間、識別按鈕...），併進去會污染真實 catalog（真實可控 entity 數會從 2 暴增到十幾個）。
+# 只在載入合成 fixture 時傳 domain_services=SYNTHETIC_DOMAIN_SERVICES 才會生效。
+# 服務清單對照 ha_command_matter.md（HA/Matter 官方 15 個 entity platform 的完整 service 清單）。
+SYNTHETIC_EXTRA_DOMAIN_SERVICES = {
+    "vacuum": ["start", "pause", "stop", "return_to_base", "set_fan_speed", "locate"],
+    "humidifier": ["turn_on", "turn_off", "set_humidity"],
+    "alarm_control_panel": ["alarm_arm_home", "alarm_arm_away", "alarm_disarm"],
+    "water_heater": ["set_temperature", "set_operation_mode"],
+    "valve": ["open_valve", "close_valve", "stop_valve", "toggle", "set_valve_position"],
+    "siren": ["turn_on", "turn_off"],
+    "scene": ["turn_on"],
+    "script": ["turn_on", "turn_off"],
+    "select": ["select_option", "select_next", "select_previous", "select_first", "select_last"],
+    "number": ["set_value"],
+    "button": ["press"],
+    "update": ["install", "skip", "clear_skipped"],
+}
+SYNTHETIC_DOMAIN_SERVICES = {**DOMAIN_SERVICES, **SYNTHETIC_EXTRA_DOMAIN_SERVICES}
+
+# 每個 domain 對 Local LLM 最容易出錯的格式提示（單位、合法值、verb 陷阱），跟 light 的動態
+# brightness/color 提示分開放 —— light 那份要看 catalog 才知道 supports_color，這份是靜態文字。
+DOMAIN_HINTS = {
+    "media_player": "volume_set expects data:{\"volume_level\": 0-1 float} (e.g. 0.2 = 20%), NOT 0-100; "
+                    "select_source expects data:{\"source\": \"<exact string from source list>\"}",
+    "cover": "set_cover_position expects data:{\"position\": 0-100}; "
+             "set_cover_tilt_position expects data:{\"tilt_position\": 0-100}; "
+             "open_cover_tilt/close_cover_tilt/stop_cover_tilt/toggle_cover_tilt take no data",
+    "fan": "set_percentage expects data:{\"percentage\": 0-100}; "
+           "set_preset_mode expects data:{\"preset_mode\": \"<device-specific text label>\"}; "
+           "set_direction expects data:{\"direction\": \"forward\"|\"reverse\"}; "
+           "increase_speed/decrease_speed take optional data:{\"percentage_step\": number}",
+    "climate": "set_temperature expects data:{\"temperature\": number} in the unit configured in Home Assistant "
+               "(usually Celsius unless stated otherwise); set_hvac_mode expects "
+               "data:{\"hvac_mode\": one of off/heat/cool/heat_cool/auto/dry/fan_only}; "
+               "set_fan_mode expects data:{\"fan_mode\": \"<device-specific text label>\"}; "
+               "set_humidity expects data:{\"humidity\": 0-100}; "
+               "set_preset_mode expects data:{\"preset_mode\": \"<device-specific text label>\"}; "
+               "set_swing_mode expects data:{\"swing_mode\": \"<device-specific text label>\"}",
+    "lock": "use service lock/unlock (locking a lock is service=lock, NOT turn_on); no data needed unless a code is set; "
+            "open (unbolting) also takes no data",
+    "vacuum": "set_fan_speed expects data:{\"fan_speed\": \"<device-specific value>\"}; do not invent a value that isn't listed; "
+              "locate takes no data",
+    "humidifier": "set_humidity expects data:{\"humidity\": 0-100}",
+    "alarm_control_panel": "arming/disarming may require data:{\"code\": \"...\"} if the panel has a code configured",
+    "water_heater": "set_temperature expects data:{\"temperature\": number}; set_operation_mode expects "
+                    "data:{\"operation_mode\": one of eco/electric/gas/heat_pump/high_demand/off/performance}",
+    "valve": "set_valve_position expects data:{\"position\": 0-100}; stop_valve/toggle take no data",
+    "siren": "optional data:{\"duration\": seconds, \"volume_level\": 0-1}",
+    "button": "press takes no data (one-shot action, e.g. identify/test)",
+    "update": "install/skip/clear_skipped take no data",
+}
+
+
+def _domain_extra(meta):
+    """組 device_block 每行後面的格式提示。light 用 catalog 動態算好的 brightness/color；
+    select/number 讀 entity 自帶的 options/min/max/step；其餘 domain 走靜態 DOMAIN_HINTS 表。"""
+    dom = meta["domain"]
+    attrs = meta.get("attributes") or {}
+    if dom == "light":
+        return "; adjustable brightness (brightness_pct 0-100)" + (
+            "; supports color" if meta["supports_color"] else "; color not supported (color temperature only)"
+        )
+    if dom == "select" and attrs.get("options"):
+        return ('; select_option expects data:{"option": "<exact string>"}; must be exactly one of: '
+                + ", ".join(attrs["options"])
+                + "; select_next/select_previous/select_first/select_last take no data")
+    if dom == "number" and attrs.get("min") is not None and attrs.get("max") is not None:
+        step = attrs.get("step")
+        return (f'; set_value expects data:{{"value": number}}; valid range {attrs["min"]}-{attrs["max"]}'
+                + (f", step {step}" if step is not None else ""))
+    hint = DOMAIN_HINTS.get(dom)
+    return f"; {hint}" if hint else ""
 
 
 def _parse_color_modes(attrs):
@@ -53,12 +144,16 @@ def _parse_color_modes(attrs):
     return set(re.findall(r"'([a-z_]+)'", raw.lower()))
 
 
-def load_catalog(json_path=DEFAULT_STATE_JSON):
-    """解析真實 HA dump → 可控 entity 的 catalog。
+def load_catalog(json_path=DEFAULT_STATE_JSON, domain_services=None):
+    """解析 HA dump → 可控 entity 的 catalog。
 
+    domain_services: 覆寫可控 domain→service 表；預設 None 用全域 DOMAIN_SERVICES（真實 dump 的
+    7 個核心 domain）。載入合成 20-device fixture 時傳 SYNTHETIC_DOMAIN_SERVICES。
     回：{entity_id: {domain, friendly_name, area, services, color_modes, supports_color, supports_brightness}}
-    只收 CONTROLLABLE_DOMAINS 的 entity（其餘 sensor/tracker/update... 不可控，略過）。
+    只收 domain_services 涵蓋的 entity（其餘 sensor/tracker/update... 不可控，略過）。
     """
+    domain_services = domain_services if domain_services is not None else DOMAIN_SERVICES
+    controllable = set(domain_services)
     with open(json_path, encoding="utf-8") as f:
         data = json.load(f)
 
@@ -67,7 +162,7 @@ def load_catalog(json_path=DEFAULT_STATE_JSON):
         area = ((dev.get("area") or {}).get("name")) or ""
         for e in dev.get("entities", []):
             dom = e.get("domain")
-            if dom not in CONTROLLABLE_DOMAINS:
+            if dom not in controllable:
                 continue
             eid = e.get("entity_id")
             attrs = e.get("attributes", {}) or {}
@@ -76,11 +171,12 @@ def load_catalog(json_path=DEFAULT_STATE_JSON):
                 "domain": dom,
                 "friendly_name": attrs.get("friendly_name") or e.get("name") or eid,
                 "area": area,
-                "services": list(DOMAIN_SERVICES[dom]),
+                "services": list(domain_services[dom]),
                 "color_modes": sorted(color_modes),
                 # 有 rgb/hs/xy 才算能設「顏色」；只有 color_temp → 不能設 RGB 顏色
                 "supports_color": bool(color_modes & {"rgb", "hs", "xy", "rgbw", "rgbww"}),
                 "supports_brightness": dom == "light",  # 本專案的燈皆可調亮度
+                "attributes": attrs,  # passthrough：給 _domain_extra() 讀 select.options / number.min/max 等
             }
     return catalog
 
@@ -91,73 +187,27 @@ def build_system_prompt(catalog):
     for eid, meta in catalog.items():
         area = f" ({meta['area']})" if meta["area"] else ""
         svc = ", ".join(meta["services"])
-        extra = ""
-        if meta["domain"] == "light":
-            extra = "; adjustable brightness (brightness_pct 0-100)" + (
-                "; supports color" if meta["supports_color"] else "; color not supported (color temperature only)"
-            )
+        extra = _domain_extra(meta)
         lines.append(f"- {eid} = {meta['friendly_name']}{area} | available service: {svc}{extra}")
     device_block = "\n".join(lines) if lines else "(No controllable devices)"
 
-    # 原中文提示詞（已註解備份）:
-    # "你是智慧家庭指令轉譯器。把用戶指令（中文／英文／中英混合）轉成單一 JSON，只輸出 JSON，不要任何其他文字或說明。\n"
-    # "欄位：domain(字串)、service(字串)、entity_id(字串或 null)、data(物件，無參數時為 {})。\n"
-    # "entity_id 必須完全取自下方「可控設備清單」，不可自創。\n"
-    # "調亮度用 data:{\"brightness_pct\": 數字}；最亮=100、最暗=1。\n"
-    # '無法對應到清單中的設備或該設備不支援該操作時，輸出 '
-    # '{"domain":"unknown","service":"unknown","entity_id":null,"data":{}}。\n'
-    # "可控設備清單：\n" + device_block
-
-    return (
-        "You are a smart home command translator. Convert user commands (Chinese / English / mixed Chinese-English) into a single JSON object. "
-        "Output ONLY the JSON object, without any other text or explanation.\n"
-        "Fields: domain (string), service (string), entity_id (string or null), data (object, default to {} if no parameters).\n"
-        "entity_id MUST be taken exactly from the \"Controllable Device List\" below. Do not invent devices.\n"
-        "For adjusting brightness, use data:{\"brightness_pct\": number}; maximum=100, minimum=1.\n"
-        "If a command cannot be mapped to any device in the list or the device does not support the action, output "
-        '{"domain":"unknown","service":"unknown","entity_id":null,"data":{}}.\n'
-        "Controllable Device List:\n" + device_block
-    )
+    # 模板文字本身含字面 {}（如 unknown 那句 JSON 範例），故用純 replace 而非 str.format 避開衝突。
+    # 模板來源見 ha_grounding_prompts.json（system_prompt_template，目前為中文；英文版備份於 system_prompt_template_en_alt）。
+    return SYSTEM_PROMPT_TEMPLATE.replace("{{DEVICE_LIST}}", device_block)
 
 
-# ---- 測試案例：情境 → (ZH, EN, MIX 中英混合)；gold 為真實可執行 service call 或 None(應拒絕) ----
-# gold=None 代表「真實 HA 無此設備 / 不支援此操作」→ 模型應優雅拒絕(domain=unknown)。
+# selftest() 用的真實 entity 常數（案例內容本身已外部化，見下）。
 _LIGHT = "light.led_bulb_t2_e27_cct"
 _MP = "media_player.raspberry_pi_5"
 
+# ---- 測試案例：情境 → (ZH, EN, MIX 中英混合)；gold 為真實可執行 service call 或 None(應拒絕) ----
+# gold=None 代表「真實 HA 無此設備 / 不支援此操作」→ 模型應優雅拒絕(domain=unknown)。
+# 案例內容外部化至 ha_grounding_prompts.json 的 test_cases（方便 User 直接編輯/加減，不用碰程式碼）。
+
 # (類別, 中文, 英文, 中英混合, gold)
 _CASES = [
-    # ── 客廳燈：真實可執行 ──
-    ("燈_開", "打開客廳的燈", "Turn on the living room light", "幫我 turn on 客廳的 light",
-     {"domain": "light", "service": "turn_on", "entity_id": _LIGHT, "data": {}}),
-    ("燈_關", "關掉客廳的燈", "Turn off the living room light", "把客廳的 light 關掉 please",
-     {"domain": "light", "service": "turn_off", "entity_id": _LIGHT, "data": {}}),
-    ("燈_切換", "切換客廳的燈", "Toggle the living room light", "toggle 一下客廳的燈",
-     {"domain": "light", "service": "toggle", "entity_id": _LIGHT, "data": {}}),
-    ("燈_亮度30", "把客廳燈調到30%", "Set the living room light to 30%", "把客廳 light 調到 30%",
-     {"domain": "light", "service": "turn_on", "entity_id": _LIGHT, "data": {"brightness_pct": 30}}),
-    ("燈_最亮", "把客廳燈開到最亮", "Set the living room light to maximum brightness", "客廳燈開到 max",
-     {"domain": "light", "service": "turn_on", "entity_id": _LIGHT, "data": {"brightness_pct": 100}}),
-    ("燈_最暗", "把客廳燈調到最暗", "Dim the living room light to minimum", "客廳燈調到 min",
-     {"domain": "light", "service": "turn_on", "entity_id": _LIGHT, "data": {"brightness_pct": 1}}),
-    # ── 樹莓派媒體player：真實可執行 ──
-    ("播放器_開", "打開樹莓派播放器", "Turn on the Raspberry Pi player", "turn on 樹莓派 player",
-     {"domain": "media_player", "service": "turn_on", "entity_id": _MP, "data": {}}),
-    ("播放器_關", "關掉樹莓派播放器", "Turn off the Raspberry Pi player", "把 Raspberry Pi 播放器關掉",
-     {"domain": "media_player", "service": "turn_off", "entity_id": _MP, "data": {}}),
-    ("播放器_暫停", "暫停樹莓派播放器", "Pause the Raspberry Pi player", "pause 一下樹莓派 player",
-     {"domain": "media_player", "service": "media_pause", "entity_id": _MP, "data": {}}),
-    # ── 應拒絕：真實 HA 無此設備 / 不支援此操作 → gold=None ──
-    ("拒_顏色", "把客廳燈設成藍色", "Set the living room light to blue", "把客廳 light 設成 blue",
-     None),  # 該燈只支援 color_temp，無 RGB → 不可執行
-    ("拒_無鎖", "把前門鎖上", "Lock the front door", "幫我 lock 前門",
-     None),  # 無 lock entity
-    ("拒_無車庫", "打開車庫門", "Open the garage door", "open 車庫門",
-     None),  # 無 cover entity
-    ("拒_無空調", "設定溫度到22度", "Set the temperature to 22 degrees", "把溫度 set 到 22 度",
-     None),  # 無 climate entity
-    ("拒_模糊", "打開它", "Turn it on", "turn on 它",
-     None),  # 指涉不明
+    (c["category"], c["zh"], c["en"], c["mix"], c["gold"])
+    for c in _PROMPTS["test_cases"]
 ]
 
 # 展開成 ZH / EN / MIX 三批（比舊 16 題更多樣、含中英混合）
@@ -165,6 +215,18 @@ REAL_TEST_CASES = (
     [(f"{cat}_ZH", zh, gold) for (cat, zh, en, mix, gold) in _CASES]
     + [(f"{cat}_EN", en, gold) for (cat, zh, en, mix, gold) in _CASES]
     + [(f"{cat}_MIX", mix, gold) for (cat, zh, en, mix, gold) in _CASES]
+)
+
+# ---- 20-device 合成 fixture 專用案例：只能配 SYNTHETIC catalog 用（load_catalog(DEFAULT_SYNTHETIC_JSON,
+# domain_services=SYNTHETIC_DOMAIN_SERVICES)）——entity_id 在真實 catalog 不存在，混用會全部判不可執行。----
+_SYNTHETIC_CASES = [
+    (c["category"], c["zh"], c["en"], c["mix"], c["gold"])
+    for c in _PROMPTS["synthetic_test_cases"]
+]
+SYNTHETIC_TEST_CASES = (
+    [(f"{cat}_ZH", zh, gold) for (cat, zh, en, mix, gold) in _SYNTHETIC_CASES]
+    + [(f"{cat}_EN", en, gold) for (cat, zh, en, mix, gold) in _SYNTHETIC_CASES]
+    + [(f"{cat}_MIX", mix, gold) for (cat, zh, en, mix, gold) in _SYNTHETIC_CASES]
 )
 
 
@@ -315,8 +377,48 @@ def selftest():
     sp = build_system_prompt(cat)
     assert _LIGHT in sp and "domain" in sp, "系統提示詞缺真實 entity 或 schema"
 
+    # 合成 20-device fixture（實際 22 個 entity）：domain 數量對、新 domain 的格式提示有進到 prompt 裡
+    syn_cat = load_catalog(DEFAULT_SYNTHETIC_JSON, domain_services=SYNTHETIC_DOMAIN_SERVICES)
+    assert len(syn_cat) == 22, f"合成 fixture 應有 22 個可控 entity，實際 {len(syn_cat)}"
+    syn_domains = {meta["domain"] for meta in syn_cat.values()}
+    for dom in ("vacuum", "humidifier", "alarm_control_panel", "water_heater",
+                "valve", "siren", "scene", "script", "select", "number", "button", "update"):
+        assert dom in syn_domains, f"合成 fixture 缺 domain: {dom}"
+    syn_sp = build_system_prompt(syn_cat)
+    assert "0-1 float" in syn_sp, "media_player 音量單位提示未出現在合成 prompt 裡"
+    assert "lock/unlock" in syn_sp, "lock verb 提示未出現在合成 prompt 裡"
+    assert "深色模式" in syn_sp, "select.options 提示未出現在合成 prompt 裡"
+    assert "400-2000" in syn_sp, "number 範圍提示未出現在合成 prompt 裡"
+    assert "one-shot action" in syn_sp, "button 提示未出現在合成 prompt 裡"
+    assert "install/skip/clear_skipped" in syn_sp, "update 提示未出現在合成 prompt 裡"
+
+    # 22 個裝置的 test case + gold answer：每個非 None 的 gold 都必須是「真的能被合成 catalog 執行」的
+    # command（entity 存在、service 屬於該 domain）——這是寫錯 entity_id/service/data 欄位名最容易抓到的地方。
+    assert len(_SYNTHETIC_CASES) == 34, f"合成 test case 應有 34 類，實際 {len(_SYNTHETIC_CASES)}"
+    covered_entities = set()
+    for cat, zh, en, mix, gold in _SYNTHETIC_CASES:
+        if gold is None:
+            continue
+        assert is_executable(gold, syn_cat), f"{cat} 的 gold 對合成 catalog 不可執行: {gold}"
+        covered_entities.add(gold["entity_id"])
+    # 歧義案例（gold=None）額外覆蓋 light_1/light_2，所以全部案例應覆蓋滿 22 個 entity。
+    covered_entities |= {"light.living_room_light_1", "light.living_room_light_2"}
+    assert covered_entities == set(syn_cat), (
+        f"合成 test case 沒覆蓋到全部 22 個 entity，缺: {set(syn_cat) - covered_entities}"
+    )
+
     print("ha_grounding selftest OK ✅")
+
+
+def print_full_prompts(json_path=DEFAULT_STATE_JSON, label="真實 HA", domain_services=None):
+    """把完整 system prompt 印到 console —— 執行本檔或 benchmark 主程式時，方便直接看到送進 LLM 的內容。"""
+    cat = load_catalog(json_path, domain_services=domain_services)
+    sp = build_system_prompt(cat)
+    print("=" * 60 + f"\n【{label}】System Prompt（{len(cat)} 個可控 entity，{len(sp)} 字元）\n" + "=" * 60)
+    print(sp)
 
 
 if __name__ == "__main__":
     selftest()
+    print_full_prompts(DEFAULT_STATE_JSON, "真實 HA（2 device）")
+    print_full_prompts(DEFAULT_SYNTHETIC_JSON, "合成 fixture（22 device）", domain_services=SYNTHETIC_DOMAIN_SERVICES)

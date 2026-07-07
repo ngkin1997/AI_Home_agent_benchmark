@@ -6,7 +6,7 @@
 - **`dify_test.py`** — 主腳本（重用 `ollama_ssh_test.py` 的 Ollama 半段/圖表；grounding+案例+計分改用 `ha_grounding.py`，新增 Dify streaming 半段與整合圖）
 - **`ha_grounding.py`** — ⭐ 真實 HA 領域邏輯（`load_catalog`/`build_system_prompt`/`REAL_TEST_CASES`/`score_service_call`/`to_ha_payload`）。詳見下方「真實 HA grounding」節
 - **`ollama_ssh_test.py`** — 被 import 重用（`run_remote_ollama_test`/`build_options`/`BASE_PAYLOAD`/SSH 設定/圖表字型/`MODEL_TO_GROUP`）。其 `SYSTEM_PROMPT`/`TEST_CASES`/`score_response`（虛構設備、舊 schema）**已不再被 dify_test.py 使用**
-- **`analyze_logs.py`** — 被 import 重用（產 `model_fail_cases_details.md`，把 backend 當「設定檔」維度）
+- ~~`analyze_logs.py` — 產 `model_fail_cases_details.md`~~ **已移除**：其比對邏輯仍是舊 schema（`{intent,entity_id,value}`），從未跟上 `ha_grounding.py` 的 `{domain,service,entity_id,data}`，報表「錯誤原因」不可信（見下方「合成 fixture」節）
 - **`{時間}_dify_test/`** — 每次執行的產出資料夾（log/csv/png/jsonl 全在裡面）
 
 ## 怎麼跑
@@ -28,6 +28,54 @@ python3 dify_test.py --selftest   # 純 assert 自我檢查（計分契約 + SSE
 - **測試案例擴充**：`REAL_TEST_CASES` = 14 情境 × **ZH / EN / 中英混合(code-switched)** = 42 題（原本 16），含開關/切換/亮度(30%/最亮/最暗)/媒體player，及應拒絕例（設藍色、鎖前門、開車庫、設溫度、模糊指令）。
 
 > ⚠️ **Dify 半段對等性**：Dify workflow 的 LLM 節點提示詞在 **Dify UI** 內定義，非本腳本。要讓 Dify 半段公平對比新 schema，須到 Dify 編輯器把該節點提示詞換成同一份 grounded prompt（或改 workflow 讓 `inputs` 吃 `catalog`）。UI 未更新前，Dify 半段的準確率/可執行率會偏低。本輪已確保 **Ollama 直連半段**完整走真實 grounding。
+
+### 22-device 合成 fixture（最差情況測試，`ha_data/ha_synthetic/ha_synthetic_20devices.json`）
+
+真實 dump 只有 2 個可控 entity，不夠測「多 domain 最差情況」，另建一份橫跨 19 個 domain 的合成假資料
+（不改真實 dump）。案例定義在 `ha_grounding_prompts.json` 的 `synthetic_test_cases`（**34 類 ×
+ZH/EN/MIX = 102 題**），展開成 `ha_grounding.SYNTHETIC_TEST_CASES`。domain/service 對照官方
+`ha_command_matter.md`（HA/Matter 15 個 entity platform 的完整 service 清單）。
+
+| Domain | Entity | 涵蓋的 service |
+|---|---|---|
+| light | `living_room_light_1`/`_2`（同名，測歧義）、`bedroom_light` | turn_on/off/toggle |
+| switch | `living_room_switch` | turn_on/off/toggle |
+| fan | `living_room_fan` | turn_on/off/toggle、set_percentage、set_preset_mode、oscillate、set_direction、increase/decrease_speed |
+| climate | `living_room_thermostat` | set_temperature、set_hvac_mode、set_fan_mode、set_humidity、set_preset_mode、set_swing_mode |
+| media_player | `living_room_tv` | turn_on/off/toggle、media_play/pause/stop、volume_set、volume_mute、select_source |
+| cover | `bedroom_blinds`、`garage_door` | open/close/stop/toggle_cover(_tilt)、set_cover_(tilt_)position |
+| humidifier | `bedroom_humidifier` | turn_on/off、set_humidity |
+| lock | `front_door` | lock、unlock、open（解閂） |
+| valve | `garden_water_valve` | open/close/stop_valve、toggle、set_valve_position |
+| vacuum | `robot_vacuum` | start/pause/stop、return_to_base、set_fan_speed、locate |
+| alarm_control_panel | `home_alarm` | alarm_arm_home/away、alarm_disarm |
+| water_heater | `main_water_heater` | set_temperature、set_operation_mode |
+| siren | `security_siren` | turn_on/off |
+| scene | `movie_night` | turn_on |
+| script | `goodnight_routine` | turn_on/off |
+| number | `co2_threshold` | set_value |
+| select | `display_mode` | select_option、select_next/previous/first/last |
+| button | `smoke_detector_test` | press |
+| update | `smart_plug_firmware` | install、skip、clear_skipped |
+
+**刻意排除**：`homeassistant.turn_on/off`（area 定址，跟現在 per-entity catalog 模型不符，需改 schema
+才能支援）、Matter 配對/commissioning（非裝置控制，跟 NL→service-call 任務無關）、`binary_sensor` /
+`sensor` / `event`（唯讀無 service，不放進 catalog，改用「應拒絕」案例覆蓋）。
+
+**已知限制**：`合成_燈_歧義`（light_1/light_2 同名）目前**所有模型 100% 答錯**，即使 system prompt
+已加規則「同時符合多台設備視為無法判定→輸出 unknown」——local 模型難以單靠文字規則學會這種需跨行比對
+friendly_name 的邏輯（甚至讓提示詞加長後，`gemma4:e4b` 開始出現幻覺 domain）。這題會讓整體準確率統一
+低估 ~4-5 個百分點，解讀報告時建議排除這題單看其餘案例。
+
+**怎麼切換**：`dify_test.py` / `dify_test_local.py` 頂部設定區改這兩行（兩處要一起換，
+`SYNTHETIC_TEST_CASES` 的 gold entity_id 只在合成 catalog 存在）：
+```python
+CATALOG = ha_grounding.load_catalog(
+    ha_grounding.DEFAULT_SYNTHETIC_JSON, domain_services=ha_grounding.SYNTHETIC_DOMAIN_SERVICES
+)
+TEST_CASES = ha_grounding.SYNTHETIC_TEST_CASES
+```
+換回真實 2-device：改回 `ha_grounding.load_catalog()` / `ha_grounding.REAL_TEST_CASES`。
 
 ## 架構與拓樸
 兩條路徑、同一批題、逐模型交錯跑：每個 model 先跑完 Ollama 16 題，再跑完 Dify 16 題，換下一個 model。
